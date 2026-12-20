@@ -57,10 +57,7 @@ def generate_reply(prompt):
             "systemInstruction": {
                 "parts": [{
                     "text": (
-                        "You are an AI assistant communicating through "
-                        "an ASCII terminal in a game. Keep responses "
-                        "concise. Use plain ASCII characters only. "
-                        "Avoid Markdown and unusual symbols."
+                        "You are a concise, helpful AI assistant. due to the limits of the enviroment, You can only use ASCII characters avoid fancy text like Markdown or formatting"
                     )
                 }]
             },
