@@ -1,110 +1,152 @@
 
 from flask import Flask, request, Response
-from threading import Condition
-import time
+from threading import Thread, Lock
+from collections import deque
+import os
+import requests
 
 app = Flask(__name__)
 
-condition = Condition()
+# Gemini configuration
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
 
-def new_round():
-    return {
-        "a": None,
-        "b": None,
-        "sum": None,
-        "carry": None,
-        "readers": 0,
-        "failed": False
-    }
+# Protocol state
+state_lock = Lock()
+prompt_buffer = bytearray()
+output_queue = deque()
+generation_running = False
 
-current_round = new_round()
+ETX = 3       # End of prompt
+EOT = 4       # End of response
+NOT_READY = 0 # No output byte available
+ACK = 6       # Input byte accepted
+NAK = 21      # Input rejected / server busy
 
 
-def handle_input(role):
-    global current_round
+def send_byte(value):
+    """Return one byte using the leading-1 workaround."""
+    bits = format(value & 255, "08b")
+    return Response("1" + bits, mimetype="text/plain")
 
-    value = request.form.get("value", "")
 
-    # Validate the incoming byte
-    if len(value) != 8 or any(bit not in "01" for bit in value):
-        return Response("100000000", status=400,
-                        mimetype="text/plain")
+def generate_reply(prompt):
+    global generation_running
 
-    with condition:
-        round_data = current_round
+    try:
+        if not GEMINI_API_KEY:
+            raise RuntimeError("GEMINI_API_KEY is not configured")
 
-        # Store this transmitter's input
-        round_data[role] = value
-        print(role.upper(), "received:", value)
+        url = (
+            "https://generativelanguage.googleapis.com/"
+            f"v1beta/models/{GEMINI_MODEL}:generateContent"
+        )
 
-        # If both inputs have arrived, calculate!
-        if round_data["a"] is not None and round_data["b"] is not None:
-            a = int(round_data["a"], 2)
-            b = int(round_data["b"], 2)
+        headers = {
+            "Content-Type": "application/json",
+            "x-goog-api-key": GEMINI_API_KEY
+        }
 
-            result = a + b
+        data = {
+            "systemInstruction": {
+                "parts": [{
+                    "text": (
+                        "You are an AI assistant communicating through "
+                        "an ASCII terminal in a game. Keep responses "
+                        "concise. Use plain ASCII characters only. "
+                        "Avoid Markdown and unusual symbols."
+                    )
+                }]
+            },
+            "contents": [{
+                "role": "user",
+                "parts": [{"text": prompt}]
+            }],
+            "generationConfig": {
+                "maxOutputTokens": 160
+            }
+        }
 
-            round_data["sum"] = format(result & 255, "08b")
-            round_data["carry"] = format((result >> 8) & 1, "08b")
+        response = requests.post(
+            url,
+            headers=headers,
+            json=data,
+            timeout=60
+        )
 
-            print("SUM:", round_data["sum"])
-            print("CARRY:", round_data["carry"])
+        response.raise_for_status()
+        result = response.json()
 
-            condition.notify_all()
+        reply = result["candidates"][0]["content"]["parts"][0]["text"]
 
-        else:
-            # Wait for the other transmitter
-            completed = condition.wait_for(
-                lambda: round_data["sum"] is not None
-                        or round_data["failed"],
-                timeout=20
-            )
+        # The game sends and receives ASCII bytes.
+        reply_bytes = reply.encode("ascii", errors="replace")
 
-            if not completed:
-                round_data["failed"] = True
+        # Keep responses reasonably short.
+        reply_bytes = reply_bytes[:512]
 
-                if current_round is round_data:
-                    current_round = new_round()
+    except Exception as error:
+        print("Gemini error:", str(error))
+        reply_bytes = b"Sorry, AI request failed."
 
-                condition.notify_all()
+    with state_lock:
+        output_queue.extend(reply_bytes)
+        output_queue.append(EOT)
+        generation_running = False
 
-                return Response("100000000",
-                                mimetype="text/plain")
-
-        if round_data["failed"]:
-            return Response("100000000",
-                            mimetype="text/plain")
-
-        # A outputs carry, B outputs sum
-        if role == "a":
-            output = round_data["carry"]
-        else:
-            output = round_data["sum"]
-
-        # Both transmitters have received their responses:
-        # prepare for the next calculation.
-        round_data["readers"] += 1
-
-        if round_data["readers"] == 2:
-            if current_round is round_data:
-                current_round = new_round()
-
-            condition.notify_all()
-
-        # Leading 1 preserves the 8-bit output
-        return Response("1" + output, mimetype="text/plain")
+    print("Response queued:", len(reply_bytes), "bytes")
 
 
 @app.route("/", methods=["GET"])
 def home():
-    return "Build Logic 8-bit Adder is online!"
+    return "Build Logic Gemini Terminal is online!"
 
 
-@app.route("/a", methods=["POST"])
-def input_a():
-    return handle_input("a")
+@app.route("/write", methods=["POST"])
+def write():
+    global generation_running, prompt_buffer
+
+    value = request.form.get("value", "")
+
+    if len(value) != 8 or any(bit not in "01" for bit in value):
+        return send_byte(NAK)
+
+    incoming = int(value, 2)
+
+    with state_lock:
+        if generation_running:
+            return send_byte(NAK)
+
+        if incoming == ETX:
+            prompt = prompt_buffer.decode("ascii", errors="replace")
+            prompt_buffer.clear()
+
+            generation_running = True
+
+            Thread(
+                target=generate_reply,
+                args=(prompt,),
+                daemon=True
+            ).start()
+
+            print("Prompt submitted:", repr(prompt))
+            return send_byte(ACK)
+
+        # Only accept ordinary printable ASCII and newline.
+        if incoming == 10 or 32 <= incoming <= 126:
+            if len(prompt_buffer) < 2000:
+                prompt_buffer.append(incoming)
+                return send_byte(ACK)
+
+        return send_byte(NAK)
 
 
-@app.route("/b", methods=["POST"])
-def input_b():
-    return handle_input("b")
+@app.route("/read", methods=["POST"])
+def read():
+    with state_lock:
+        if output_queue:
+            value = output_queue.popleft()
+        else:
+            value = NOT_READY
+
+    return send_byte(value)
