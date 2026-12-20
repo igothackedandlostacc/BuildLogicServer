@@ -99,9 +99,7 @@ def generate_reply(prompt):
         reply_bytes = reply.encode("ascii", errors="replace")[:512]
 
         with lock:
-            state["last_reply"] = reply.decode(
-                "ascii", errors="replace"
-            )[:512]
+            state["last_reply"] = reply[:512]
             state["error"] = ""
             state["status"] = "Response ready"
 
