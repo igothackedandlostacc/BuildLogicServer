@@ -57,9 +57,10 @@ def generate_reply(prompt):
             "systemInstruction": {
                 "parts": [{
                     "text": (
-                        "You are testing a connection. "
-                        "Regardless of the user's message, reply with exactly "
-                        "GEMINI_CONNECTION_OK and nothing else."
+                        "You are an AI assistant communicating through "
+                        "an ASCII terminal in a game. Keep responses "
+                        "concise. Use plain ASCII characters only. "
+                        "Avoid Markdown and unusual symbols."
                     )
                 }]
             },
