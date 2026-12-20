@@ -28,6 +28,7 @@ GEMINI_URL = (
 
 MAX_PROMPT_CHARACTERS = 2000
 MAX_REPLY_CHARACTERS = 512
+MAX_MEMORY_MESSAGES = 20
 
 SYSTEM_PROMPT = """
 You are a helpful AI assistant.
@@ -42,13 +43,16 @@ Prefer characters that can be displayed by the user's interface.
 
 
 # ============================================================
-# BUILD LOGIC PROTOCOL
+# PROTOCOL COMMANDS
 # ============================================================
 
-ETX = 3
+SUBMIT = 255
+
+CLEAR_DRAFT = 63
+CANCEL_RESPONSE = 64
+CLEAR_MEMORY = 127
 
 EOT = 128
-NOT_READY = 129
 
 ACK = 6
 NAK = 21
@@ -56,8 +60,8 @@ NAK = 21
 
 def send_byte(value):
     """
-    The leading '1' is an empirical workaround for
-    Build Logic's HTTP response parsing.
+    The leading '1' is an empirical Build Logic workaround.
+    The actual payload is the final 8 bits.
     """
     return Response(
         "1" + format(value & 255, "08b"),
@@ -67,7 +71,7 @@ def send_byte(value):
 
 
 # ============================================================
-# CUSTOM GAME CHARACTER TABLE
+# CHARACTER TABLE
 # ============================================================
 
 GAME_CHARACTERS = (
@@ -81,20 +85,14 @@ GAME_CHARACTERS = (
     "ÀÂÇÈÉÊÌÏÛ¦{}^><█➡⬅⬆⬇ "
 )
 
-assert len(GAME_CHARACTERS) == 128, (
-    f"Character table has {len(GAME_CHARACTERS)} entries, not 128!"
-)
+assert len(GAME_CHARACTERS) == 128
 
 
 # ============================================================
-# INPUT DECODER: GAME CODES -> UNICODE
+# INPUT DECODER
 # ============================================================
 
 def decode_game_input(values):
-    """
-    Converts Build Logic character codes into Unicode text.
-    """
-
     return "".join(
         GAME_CHARACTERS[value]
         for value in values
@@ -103,7 +101,7 @@ def decode_game_input(values):
 
 
 # ============================================================
-# OUTPUT ENCODER: UNICODE -> GAME CODES
+# OUTPUT ENCODER
 # ============================================================
 
 GAME_ENCODING = {}
@@ -113,11 +111,6 @@ for index, character in enumerate(GAME_CHARACTERS):
 
 
 def encode_game_text(text):
-    """
-    Converts Gemini Unicode text into the game's character codes.
-
-    Unsupported characters become '?'.
-    """
 
     result = []
 
@@ -145,30 +138,93 @@ lock = Lock()
 prompt_buffer = []
 output_queue = deque()
 
+# Conversation memory: alternating user and assistant messages.
+conversation_history = []
+
+# Every generation has an ID.
+# Incrementing it invalidates older background requests.
+generation_id = 0
+
 state = {
     "status": "Ready",
     "generating": False,
     "current_prompt": "",
     "last_prompt": "",
     "last_reply": "",
-    "error": "",
+    "error": ""
 }
+
+
+# ============================================================
+# CANCEL GENERATION
+# ============================================================
+
+def cancel_generation(clear_memory=False):
+
+    global generation_id
+
+    with lock:
+
+        # Invalidate any currently running Gemini request.
+        generation_id += 1
+
+        state["generating"] = False
+
+        # Discard any unread response.
+        output_queue.clear()
+
+        # Discard any unfinished prompt.
+        prompt_buffer.clear()
+
+        state["current_prompt"] = ""
+        state["error"] = ""
+
+        if clear_memory:
+
+            conversation_history.clear()
+
+            state["status"] = "Memory cleared"
+
+        else:
+
+            state["status"] = "Cancelled"
 
 
 # ============================================================
 # GEMINI GENERATION
 # ============================================================
 
-def generate_reply(prompt):
+def generate_reply(prompt, request_id):
 
     try:
 
         if not GEMINI_API_KEY:
             raise RuntimeError(
-                "GEMINI_API_KEY is missing from environment variables."
+                "GEMINI_API_KEY is missing."
             )
 
+        # Get a snapshot of conversation memory.
+        with lock:
+
+            if request_id != generation_id:
+                return
+
+            history = list(conversation_history)
+
+        # Add the current prompt after previous conversation.
+        contents = history + [
+            {
+                "role": "user",
+                "parts": [
+                    {
+                        "text": prompt
+                    }
+                ]
+            }
+        ]
+
         payload = {
+
             "systemInstruction": {
                 "parts": [
                     {
@@ -177,16 +233,7 @@ def generate_reply(prompt):
                 ]
             },
 
-            "contents": [
-                {
-                    "role": "user",
-                    "parts": [
-                        {
-                            "text": prompt
-                        }
-                    ]
-                }
-            ],
+            "contents": contents,
 
             "generationConfig": {
                 "maxOutputTokens": 160
@@ -195,11 +242,14 @@ def generate_reply(prompt):
 
         response = requests.post(
             GEMINI_URL,
+
             headers={
                 "Content-Type": "application/json",
                 "x-goog-api-key": GEMINI_API_KEY
             },
+
             json=payload,
+
             timeout=60
         )
 
@@ -210,6 +260,7 @@ def generate_reply(prompt):
         candidates = result.get("candidates", [])
 
         if not candidates:
+
             raise RuntimeError(
                 "Gemini returned no candidates: "
                 + str(result.get("promptFeedback", result))
@@ -227,11 +278,36 @@ def generate_reply(prompt):
         if not reply:
             raise RuntimeError("Gemini returned an empty response.")
 
-        # Convert Unicode response into game character codes.
         encoded_reply = encode_game_text(reply)
+
         encoded_reply = encoded_reply[:MAX_REPLY_CHARACTERS]
 
         with lock:
+
+            # A newer request or cancellation may have happened
+            # while Gemini was generating.
+            if request_id != generation_id:
+                return
+
+            # Save this exchange into conversation memory.
+            conversation_history.extend([
+                {
+                    "role": "user",
+                    "parts": [
+                        {"text": prompt}
+                    ]
+                },
+                {
+                    "role": "model",
+                    "parts": [
+                        {"text": reply}
+                    ]
+                }
+            ])
+
+            # Keep memory limited to the latest 20 messages.
+            if len(conversation_history) > MAX_MEMORY_MESSAGES:
+                del conversation_history[:-MAX_MEMORY_MESSAGES]
 
             state["last_reply"] = reply[:1000]
             state["error"] = ""
@@ -248,6 +324,11 @@ def generate_reply(prompt):
 
         with lock:
 
+            # Don't let an old cancelled request overwrite
+            # the state of a newer request.
+            if request_id != generation_id:
+                return
+
             state["error"] = error_text
             state["last_reply"] = readable_error[:1000]
             state["status"] = "Error"
@@ -261,21 +342,22 @@ def generate_reply(prompt):
     finally:
 
         with lock:
-            state["generating"] = False
+
+            if request_id == generation_id:
+                state["generating"] = False
 
 
 # ============================================================
-# INPUT: BUILD LOGIC -> SERVER -> GEMINI
+# INPUT: BUILD LOGIC -> SERVER
 # ============================================================
 
 @app.route("/write", methods=["POST"])
 def write():
 
-    global prompt_buffer
+    global generation_id
 
     raw_value = request.form.get("value")
 
-    # Validate incoming binary data.
     if (
         raw_value is None
         or len(raw_value) != 8
@@ -285,24 +367,71 @@ def write():
 
     value = int(raw_value, 2)
 
+    # --------------------------------------------------------
+    # CLEAR DRAFT
+    # --------------------------------------------------------
+
+    if value == CLEAR_DRAFT:
+
+        with lock:
+
+            prompt_buffer.clear()
+
+            if not state["generating"]:
+                state["current_prompt"] = ""
+
+            state["status"] = (
+                "Generating"
+                if state["generating"]
+                else "Draft cleared"
+            )
+
+        return send_byte(ACK)
+
+    # --------------------------------------------------------
+    # CANCEL CURRENT RESPONSE
+    # --------------------------------------------------------
+
+    if value == CANCEL_RESPONSE:
+
+        cancel_generation(clear_memory=False)
+
+        return send_byte(ACK)
+
+    # --------------------------------------------------------
+    # CLEAR ALL MEMORY
+    # --------------------------------------------------------
+
+    if value == CLEAR_MEMORY:
+
+        cancel_generation(clear_memory=True)
+
+        return send_byte(ACK)
+
     prompt_to_generate = None
+    request_id = None
+
+    # --------------------------------------------------------
+    # NORMAL INPUT / SUBMISSION
+    # --------------------------------------------------------
 
     with lock:
 
-        # Prevent overlapping prompts or unread responses.
         if state["generating"] or output_queue:
             return send_byte(NAK)
 
-        # ETX means the prompt is complete.
-        if value == ETX:
+        # SUBMIT
+        if value == SUBMIT:
 
             if not prompt_buffer:
                 return send_byte(NAK)
 
-            # Decode the custom character codes into Unicode.
             prompt_to_generate = decode_game_input(prompt_buffer)
 
             prompt_buffer.clear()
+
+            generation_id += 1
+            request_id = generation_id
 
             state["current_prompt"] = prompt_to_generate
             state["last_prompt"] = prompt_to_generate
@@ -310,9 +439,9 @@ def write():
             state["status"] = "Sending to Gemini"
             state["error"] = ""
 
+        # NORMAL CHARACTER
         else:
 
-            # Only custom character codes 0-127 are valid.
             if value >= 128:
                 return send_byte(NAK)
 
@@ -325,12 +454,12 @@ def write():
                 prompt_buffer
             )
 
-    # Start Gemini in a background thread.
+    # Start Gemini without blocking the transmitter.
     if prompt_to_generate is not None:
 
         Thread(
             target=generate_reply,
-            args=(prompt_to_generate,),
+            args=(prompt_to_generate, request_id),
             daemon=True
         ).start()
 
@@ -351,14 +480,17 @@ def read():
             value = output_queue.popleft()
 
             if value == EOT:
+
                 state["status"] = "Ready"
                 state["current_prompt"] = ""
 
-        else:
+            return send_byte(value)
 
-            value = NOT_READY
-
-    return send_byte(value)
+    # No response character is available.
+    # HTTP 204 means there is no content to decode.
+    return Response(
+        status=204
+    )
 
 
 # ============================================================
@@ -371,15 +503,27 @@ def status():
     with lock:
 
         return jsonify({
+
             "status": state["status"],
+
             "model": GEMINI_MODEL,
+
             "generating": state["generating"],
+
             "current_prompt": state["current_prompt"],
+
             "last_prompt": state["last_prompt"],
+
             "last_reply": state["last_reply"],
+
             "error": state["error"],
+
             "input_characters": len(prompt_buffer),
-            "output_characters": len(output_queue)
+
+            "output_characters": len(output_queue),
+
+            "memory_messages": len(conversation_history)
+
         })
 
 
@@ -393,12 +537,15 @@ def dashboard():
     return """
 <!DOCTYPE html>
 <html>
+
 <head>
+
     <title>Build Logic AI Server</title>
 
     <meta name="viewport" content="width=device-width, initial-scale=1">
 
     <style>
+
         body {
             background: #111;
             color: #eee;
@@ -439,7 +586,9 @@ def dashboard():
         #error {
             color: #ff7777;
         }
+
     </style>
+
 </head>
 
 <body>
@@ -481,10 +630,19 @@ def dashboard():
         <div class="value" id="queue">-</div>
     </div>
 
+    <div class="card">
+        <div class="label">CONVERSATION MEMORY</div>
+        <div class="value" id="memory">0 messages</div>
+    </div>
+
     <script>
+
         async function update() {
+
             try {
+
                 const response = await fetch("/status");
+
                 const data = await response.json();
 
                 document.getElementById("status").textContent =
@@ -509,18 +667,26 @@ def dashboard():
                     "Input: " + data.input_characters +
                     " | Output: " + data.output_characters;
 
+                document.getElementById("memory").textContent =
+                    data.memory_messages + " messages";
+
             } catch (error) {
 
                 document.getElementById("status").textContent =
                     "Connection error";
+
             }
+
         }
 
         update();
+
         setInterval(update, 1000);
+
     </script>
 
 </body>
+
 </html>
 """
 
