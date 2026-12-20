@@ -1,6 +1,5 @@
 
 import os
-import unicodedata
 import requests
 
 from flask import Flask, request, Response, jsonify
@@ -27,7 +26,7 @@ GEMINI_URL = (
     + ":generateContent"
 )
 
-MAX_PROMPT_BYTES = 2000
+MAX_PROMPT_CHARACTERS = 2000
 MAX_REPLY_CHARACTERS = 512
 
 SYSTEM_PROMPT = """
@@ -37,8 +36,8 @@ Answer the user's questions naturally and conversationally.
 Keep responses reasonably concise because they will be displayed
 in a simple text-based interface.
 
-Avoid Markdown formatting and unusual Unicode characters.
-Prefer ordinary ASCII text when possible.
+Avoid Markdown formatting when possible.
+Prefer characters that can be displayed by the user's interface.
 """
 
 
@@ -48,7 +47,6 @@ Prefer ordinary ASCII text when possible.
 
 ETX = 3
 
-# These values are outside the normal character range (0-127).
 EOT = 128
 NOT_READY = 129
 
@@ -60,8 +58,6 @@ def send_byte(value):
     """
     The leading '1' is an empirical workaround for
     Build Logic's HTTP response parsing.
-
-    The actual byte is the final 8 bits.
     """
     return Response(
         "1" + format(value & 255, "08b"),
@@ -71,7 +67,7 @@ def send_byte(value):
 
 
 # ============================================================
-# CUSTOM GAME CHARACTER ENCODING
+# CUSTOM GAME CHARACTER TABLE
 # ============================================================
 
 GAME_CHARACTERS = (
@@ -90,7 +86,26 @@ assert len(GAME_CHARACTERS) == 128, (
 )
 
 
-# Duplicate characters use their first occurrence.
+# ============================================================
+# INPUT DECODER: GAME CODES -> UNICODE
+# ============================================================
+
+def decode_game_input(values):
+    """
+    Converts Build Logic character codes into Unicode text.
+    """
+
+    return "".join(
+        GAME_CHARACTERS[value]
+        for value in values
+        if 0 <= value < 128
+    )
+
+
+# ============================================================
+# OUTPUT ENCODER: UNICODE -> GAME CODES
+# ============================================================
+
 GAME_ENCODING = {}
 
 for index, character in enumerate(GAME_CHARACTERS):
@@ -99,18 +114,15 @@ for index, character in enumerate(GAME_CHARACTERS):
 
 def encode_game_text(text):
     """
-    Converts Unicode text into the game's custom 7-bit encoding.
+    Converts Gemini Unicode text into the game's character codes.
 
-    Characters not supported by the game become '?'.
-    Unicode is normalized so equivalent accented characters
-    can match the game's precomposed characters.
+    Unsupported characters become '?'.
     """
-
-    text = unicodedata.normalize("NFC", text)
 
     result = []
 
     for character in text:
+
         if character in "\r\n\t":
             character = " "
 
@@ -130,7 +142,7 @@ def encode_game_text(text):
 
 lock = Lock()
 
-prompt_buffer = bytearray()
+prompt_buffer = []
 output_queue = deque()
 
 state = {
@@ -150,6 +162,7 @@ state = {
 def generate_reply(prompt):
 
     try:
+
         if not GEMINI_API_KEY:
             raise RuntimeError(
                 "GEMINI_API_KEY is missing from environment variables."
@@ -214,12 +227,12 @@ def generate_reply(prompt):
         if not reply:
             raise RuntimeError("Gemini returned an empty response.")
 
-        # Convert Unicode Gemini output into game character codes.
+        # Convert Unicode response into game character codes.
         encoded_reply = encode_game_text(reply)
-
         encoded_reply = encoded_reply[:MAX_REPLY_CHARACTERS]
 
         with lock:
+
             state["last_reply"] = reply[:1000]
             state["error"] = ""
             state["status"] = "Response ready"
@@ -234,6 +247,7 @@ def generate_reply(prompt):
         readable_error = "AI ERROR: " + error_text
 
         with lock:
+
             state["error"] = error_text
             state["last_reply"] = readable_error[:1000]
             state["status"] = "Error"
@@ -245,12 +259,13 @@ def generate_reply(prompt):
             output_queue.append(EOT)
 
     finally:
+
         with lock:
             state["generating"] = False
 
 
 # ============================================================
-# INPUT: GAME -> SERVER -> GEMINI
+# INPUT: BUILD LOGIC -> SERVER -> GEMINI
 # ============================================================
 
 @app.route("/write", methods=["POST"])
@@ -260,7 +275,7 @@ def write():
 
     raw_value = request.form.get("value")
 
-    # Validate the incoming 8-bit binary value.
+    # Validate incoming binary data.
     if (
         raw_value is None
         or len(raw_value) != 8
@@ -274,42 +289,19 @@ def write():
 
     with lock:
 
-        # Don't accept a new prompt while generating or
-        # while an earlier response is still waiting to be read.
+        # Prevent overlapping prompts or unread responses.
         if state["generating"] or output_queue:
             return send_byte(NAK)
 
-        # ETX means the UTF-8 input is complete.
+        # ETX means the prompt is complete.
         if value == ETX:
 
             if not prompt_buffer:
                 return send_byte(NAK)
 
-            try:
-                # Decode the ENTIRE byte sequence as UTF-8.
-                prompt_to_generate = prompt_buffer.decode("utf-8")
+            # Decode the custom character codes into Unicode.
+            prompt_to_generate = decode_game_input(prompt_buffer)
 
-            except UnicodeDecodeError as error:
-
-                prompt_buffer.clear()
-
-                error_text = (
-                    "INPUT ERROR: Invalid UTF-8 at byte "
-                    + str(error.start)
-                )
-
-                state["error"] = error_text
-                state["status"] = "Input error"
-
-                output_queue.extend(
-                    encode_game_text(error_text)
-                )
-
-                output_queue.append(EOT)
-
-                return send_byte(NAK)
-
-            # Clear the input buffer after successful decoding.
             prompt_buffer.clear()
 
             state["current_prompt"] = prompt_to_generate
@@ -320,20 +312,20 @@ def write():
 
         else:
 
-            # Prevent excessively large prompts.
-            if len(prompt_buffer) >= MAX_PROMPT_BYTES:
+            # Only custom character codes 0-127 are valid.
+            if value >= 128:
                 return send_byte(NAK)
 
-            # Store the raw byte. Do NOT decode it yet.
+            if len(prompt_buffer) >= MAX_PROMPT_CHARACTERS:
+                return send_byte(NAK)
+
             prompt_buffer.append(value)
 
-            state["current_prompt"] = prompt_buffer.decode(
-                "utf-8",
-                errors="replace"
+            state["current_prompt"] = decode_game_input(
+                prompt_buffer
             )
 
     # Start Gemini in a background thread.
-    # This keeps the HTTP transmitter from waiting for generation.
     if prompt_to_generate is not None:
 
         Thread(
@@ -346,7 +338,7 @@ def write():
 
 
 # ============================================================
-# OUTPUT: SERVER -> GAME
+# OUTPUT: SERVER -> BUILD LOGIC
 # ============================================================
 
 @app.route("/read", methods=["POST"])
@@ -363,6 +355,7 @@ def read():
                 state["current_prompt"] = ""
 
         else:
+
             value = NOT_READY
 
     return send_byte(value)
@@ -385,8 +378,8 @@ def status():
             "last_prompt": state["last_prompt"],
             "last_reply": state["last_reply"],
             "error": state["error"],
-            "input_bytes": len(prompt_buffer),
-            "output_bytes": len(output_queue)
+            "input_characters": len(prompt_buffer),
+            "output_characters": len(output_queue)
         })
 
 
@@ -484,7 +477,7 @@ def dashboard():
     </div>
 
     <div class="card">
-        <div class="label">QUEUED BYTES</div>
+        <div class="label">QUEUED CHARACTERS</div>
         <div class="value" id="queue">-</div>
     </div>
 
@@ -513,11 +506,11 @@ def dashboard():
                     data.error || "None";
 
                 document.getElementById("queue").textContent =
-                    "Input: " + data.input_bytes +
-                    " bytes | Output: " + data.output_bytes +
-                    " bytes";
+                    "Input: " + data.input_characters +
+                    " | Output: " + data.output_characters;
 
             } catch (error) {
+
                 document.getElementById("status").textContent =
                     "Connection error";
             }
@@ -537,6 +530,7 @@ def dashboard():
 # ============================================================
 
 if __name__ == "__main__":
+
     app.run(
         host="0.0.0.0",
         port=int(os.environ.get("PORT", 5000))
