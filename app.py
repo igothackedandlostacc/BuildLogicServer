@@ -37,27 +37,28 @@ Keep responses reasonably concise because they will be displayed
 in a simple text-based interface.
 
 Avoid Markdown formatting when possible.
-Prefer characters that can be displayed by the user's interface.
+Prefer ordinary characters that can be displayed by the interface.
 """
 
 
 # ============================================================
-# BUILD LOGIC PROTOCOL
+# GAME PROTOCOL
 # ============================================================
 
-ETX = 3
+ETX = 63
+EOT = 64
+NOT_READY = 103
 
-EOT = 128
-NOT_READY = 129
+RESERVED_CODES = {63, 64, 103, 127}
 
-ACK = 6
-NAK = 21
+# Neutral response for /write.
+ACK_RESPONSE = 0
 
 
 def send_byte(value):
     """
-    The leading '1' is an empirical workaround for
-    Build Logic's HTTP response parsing.
+    The leading '1' is the empirical Build Logic
+    HTTP response parsing workaround.
     """
     return Response(
         "1" + format(value & 255, "08b"),
@@ -67,7 +68,7 @@ def send_byte(value):
 
 
 # ============================================================
-# CUSTOM GAME CHARACTER TABLE
+# CUSTOM CHARACTER TABLE
 # ============================================================
 
 GAME_CHARACTERS = (
@@ -81,9 +82,7 @@ GAME_CHARACTERS = (
     "ÀÂÇÈÉÊÌÏÛ¦{}^><█➡⬅⬆⬇ "
 )
 
-assert len(GAME_CHARACTERS) == 128, (
-    f"Character table has {len(GAME_CHARACTERS)} entries, not 128!"
-)
+assert len(GAME_CHARACTERS) == 128
 
 
 # ============================================================
@@ -91,14 +90,9 @@ assert len(GAME_CHARACTERS) == 128, (
 # ============================================================
 
 def decode_game_input(values):
-    """
-    Converts Build Logic character codes into Unicode text.
-    """
-
     return "".join(
         GAME_CHARACTERS[value]
         for value in values
-        if 0 <= value < 128
     )
 
 
@@ -108,17 +102,12 @@ def decode_game_input(values):
 
 GAME_ENCODING = {}
 
+# setdefault ensures duplicate characters use their first index.
 for index, character in enumerate(GAME_CHARACTERS):
     GAME_ENCODING.setdefault(character, index)
 
 
 def encode_game_text(text):
-    """
-    Converts Gemini Unicode text into the game's character codes.
-
-    Unsupported characters become '?'.
-    """
-
     result = []
 
     for character in text:
@@ -151,8 +140,36 @@ state = {
     "current_prompt": "",
     "last_prompt": "",
     "last_reply": "",
-    "error": "",
+    "error": ""
 }
+
+
+# ============================================================
+# AUTOMATED GAME MESSAGES
+# ============================================================
+
+def queue_message(message):
+    """
+    Sends a readable message to the game using normal
+    character codes, followed by EOT.
+    """
+
+    encoded = encode_game_text(message)
+    encoded = encoded[:MAX_REPLY_CHARACTERS]
+
+    with lock:
+        output_queue.extend(encoded)
+        output_queue.append(EOT)
+
+
+def report_input_error(message):
+    with lock:
+        prompt_buffer.clear()
+
+        state["error"] = message
+        state["status"] = "Input error"
+
+    queue_message(message)
 
 
 # ============================================================
@@ -164,9 +181,7 @@ def generate_reply(prompt):
     try:
 
         if not GEMINI_API_KEY:
-            raise RuntimeError(
-                "GEMINI_API_KEY is missing from environment variables."
-            )
+            raise RuntimeError("Missing GEMINI_API_KEY")
 
         payload = {
             "systemInstruction": {
@@ -225,9 +240,8 @@ def generate_reply(prompt):
         )
 
         if not reply:
-            raise RuntimeError("Gemini returned an empty response.")
+            raise RuntimeError("Gemini returned an empty response")
 
-        # Convert Unicode response into game character codes.
         encoded_reply = encode_game_text(reply)
         encoded_reply = encoded_reply[:MAX_REPLY_CHARACTERS]
 
@@ -244,16 +258,16 @@ def generate_reply(prompt):
 
         error_text = str(error)
 
-        readable_error = "AI ERROR: " + error_text
+        game_error = "AI ERROR: " + error_text
 
         with lock:
 
             state["error"] = error_text
-            state["last_reply"] = readable_error[:1000]
+            state["last_reply"] = game_error[:1000]
             state["status"] = "Error"
 
             output_queue.extend(
-                encode_game_text(readable_error)[:MAX_REPLY_CHARACTERS]
+                encode_game_text(game_error)[:MAX_REPLY_CHARACTERS]
             )
 
             output_queue.append(EOT)
@@ -271,17 +285,15 @@ def generate_reply(prompt):
 @app.route("/write", methods=["POST"])
 def write():
 
-    global prompt_buffer
-
     raw_value = request.form.get("value")
 
-    # Validate incoming binary data.
     if (
         raw_value is None
         or len(raw_value) != 8
         or any(bit not in "01" for bit in raw_value)
     ):
-        return send_byte(NAK)
+        report_input_error("INPUT ERROR: Invalid data")
+        return send_byte(ACK_RESPONSE)
 
     value = int(raw_value, 2)
 
@@ -289,35 +301,37 @@ def write():
 
     with lock:
 
-        # Prevent overlapping prompts or unread responses.
         if state["generating"] or output_queue:
-            return send_byte(NAK)
+            return send_byte(ACK_RESPONSE)
 
-        # ETX means the prompt is complete.
+        # Submit prompt.
         if value == ETX:
 
             if not prompt_buffer:
-                return send_byte(NAK)
+                report_message = "INPUT ERROR: Empty prompt"
+            else:
+                report_message = None
+                prompt_to_generate = decode_game_input(prompt_buffer)
 
-            # Decode the custom character codes into Unicode.
-            prompt_to_generate = decode_game_input(prompt_buffer)
+                prompt_buffer.clear()
 
-            prompt_buffer.clear()
+                state["current_prompt"] = prompt_to_generate
+                state["last_prompt"] = prompt_to_generate
+                state["generating"] = True
+                state["status"] = "Sending to Gemini"
+                state["error"] = ""
 
-            state["current_prompt"] = prompt_to_generate
-            state["last_prompt"] = prompt_to_generate
-            state["generating"] = True
-            state["status"] = "Sending to Gemini"
-            state["error"] = ""
+        elif value in RESERVED_CODES:
+            report_message = "INPUT ERROR: Reserved code"
+
+        elif value >= 128:
+            report_message = "INPUT ERROR: Invalid character code"
+
+        elif len(prompt_buffer) >= MAX_PROMPT_CHARACTERS:
+            report_message = "INPUT ERROR: Prompt too long"
 
         else:
-
-            # Only custom character codes 0-127 are valid.
-            if value >= 128:
-                return send_byte(NAK)
-
-            if len(prompt_buffer) >= MAX_PROMPT_CHARACTERS:
-                return send_byte(NAK)
+            report_message = None
 
             prompt_buffer.append(value)
 
@@ -325,7 +339,9 @@ def write():
                 prompt_buffer
             )
 
-    # Start Gemini in a background thread.
+    if report_message is not None:
+        queue_message(report_message)
+
     if prompt_to_generate is not None:
 
         Thread(
@@ -334,7 +350,7 @@ def write():
             daemon=True
         ).start()
 
-    return send_byte(ACK)
+    return send_byte(ACK_RESPONSE)
 
 
 # ============================================================
