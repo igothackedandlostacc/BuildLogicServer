@@ -57,10 +57,9 @@ def generate_reply(prompt):
             "systemInstruction": {
                 "parts": [{
                     "text": (
-                        "You are an AI assistant communicating through "
-                        "a simple ASCII terminal in a game. "
-                        "Keep responses concise. Use plain ASCII only. "
-                        "Avoid Markdown and unusual symbols."
+                        "You are testing a connection. "
+                        "Regardless of the user's message, reply with exactly "
+                        "GEMINI_CONNECTION_OK and nothing else."
                     )
                 }]
             },
@@ -89,6 +88,8 @@ def generate_reply(prompt):
             )
 
         result = response.json()
+        print("HTTP STATUS:", response.status_code)
+        print("RAW GEMINI RESPONSE:", response.text)
 
         if "candidates" not in result or not result["candidates"]:
             raise RuntimeError(
