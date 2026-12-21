@@ -492,6 +492,76 @@ def read():
         status=204
     )
 
+# ============================================================
+# TEST PROTOCOL - ECHO SERVER
+# ============================================================
+
+test_queue = deque()
+test_lock = Lock()
+
+TEST_SUBMIT = 255
+TEST_CLEAR = 63
+TEST_CANCEL = 64
+TEST_CLEAR_MEMORY = 127
+TEST_EOT = 128
+
+
+@app.route("/test/write", methods=["POST"])
+def test_write():
+
+    raw_value = request.form.get("value")
+
+    # Validate the incoming 8-bit binary value.
+    if (
+        raw_value is None
+        or len(raw_value) != 8
+        or any(bit not in "01" for bit in raw_value)
+    ):
+        return send_byte(NAK)
+
+    value = int(raw_value, 2)
+
+    with test_lock:
+
+        # Clear or cancel the test.
+        if value in (
+            TEST_CLEAR,
+            TEST_CANCEL,
+            TEST_CLEAR_MEMORY
+        ):
+            test_queue.clear()
+            return send_byte(ACK)
+
+        # End of test message.
+        if value == TEST_SUBMIT:
+            test_queue.append(TEST_EOT)
+            return send_byte(ACK)
+
+        # Reject invalid character codes.
+        if value >= 128:
+            return send_byte(NAK)
+
+        # Prevent the queue from growing indefinitely.
+        if len(test_queue) >= 4096:
+            return send_byte(NAK)
+
+        # Echo the exact character code.
+        test_queue.append(value)
+
+    return send_byte(ACK)
+
+
+@app.route("/test/read", methods=["POST"])
+def test_read():
+
+    with test_lock:
+
+        if test_queue:
+            value = test_queue.popleft()
+            return send_byte(value)
+
+    # No character available.
+    return Response(status=204)
 
 # ============================================================
 # DASHBOARD API
