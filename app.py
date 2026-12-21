@@ -396,9 +396,6 @@ def write():
 
         cancel_generation(clear_memory=False)
 
-        with lock:
-            output_queue.append(128)
-
         return send_byte(ACK)
 
     # --------------------------------------------------------
