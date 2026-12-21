@@ -278,7 +278,7 @@ def generate_reply(prompt, request_id):
         if not reply:
             raise RuntimeError("Gemini returned an empty response.")
 
-        encoded_reply = encode_game_text(reply)
+        encoded_reply = encode_game_text("AI: " + reply)
 
         encoded_reply = encoded_reply[:MAX_REPLY_CHARACTERS]
 
