@@ -601,6 +601,20 @@ def status():
 # DASHBOARD WEBSITE
 # ============================================================
 
+@app.route("/panel/encoding", methods=["GET"])
+def panel_encoding():
+    return jsonify({
+        "characters": GAME_CHARACTERS,
+        "commands": {
+            "submit": SUBMIT,
+            "clear_draft": CLEAR_DRAFT,
+            "cancel": CANCEL_RESPONSE,
+            "clear_memory": CLEAR_MEMORY
+        },
+        "ack": ACK,
+        "nak": NAK
+    })
+
 @app.route("/")
 def dashboard():
 
@@ -862,6 +876,215 @@ def dashboard():
         update();
 
         setInterval(update, 1000);
+
+        // ============================================================
+// CONTROL PANEL
+// ============================================================
+
+let panelConfig = null;
+let panelBusy = false;
+
+const panelResult = document.getElementById("panel-result");
+
+async function loadPanelConfig() {
+    if (!panelConfig) {
+        const response = await fetch("/panel/encoding");
+
+        if (!response.ok) {
+            throw new Error("Could not load character table.");
+        }
+
+        panelConfig = await response.json();
+    }
+
+    return panelConfig;
+}
+
+
+// Send one byte using the existing /write protocol.
+async function sendPanelByte(value) {
+    const config = await loadPanelConfig();
+
+    if (!Number.isInteger(value) || value < 0 || value > 255) {
+        throw new Error("Byte must be an integer from 0 to 255.");
+    }
+
+    const body = new URLSearchParams({
+        value: value.toString(2).padStart(8, "0")
+    });
+
+    const response = await fetch("/write", {
+        method: "POST",
+        body: body
+    });
+
+    if (!response.ok) {
+        throw new Error("HTTP error: " + response.status);
+    }
+
+    const result = (await response.text()).trim();
+
+    // Same leading-1 workaround as send_byte() in app.py.
+    if (!/^1[01]{8}$/.test(result)) {
+        throw new Error("Unexpected server response: " + result);
+    }
+
+    const reply = parseInt(result.slice(1), 2);
+
+    if (reply === config.nak) {
+        throw new Error(
+            "Server rejected the byte. Check the server status."
+        );
+    }
+
+    if (reply !== config.ack) {
+        throw new Error("Unexpected reply byte: " + reply);
+    }
+}
+
+
+// Convert website text into the game's character codes.
+function encodePanelMessage(message, config) {
+    const characters = Array.from(config.characters);
+    const encoding = new Map();
+
+    // Use the first index when the table has duplicate spaces
+    // or other duplicate characters.
+    characters.forEach((character, index) => {
+        if (!encoding.has(character)) {
+            encoding.set(character, index);
+        }
+    });
+
+    const bytes = [];
+
+    for (const character of message.normalize("NFC")) {
+        if (!encoding.has(character)) {
+            throw new Error(
+                "Unsupported character: " + character
+            );
+        }
+
+        bytes.push(encoding.get(character));
+    }
+
+    return bytes;
+}
+
+
+// Run one panel operation at a time.
+async function runPanelAction(action) {
+    if (panelBusy) {
+        return;
+    }
+
+    panelBusy = true;
+
+    const buttons = document.querySelectorAll(
+        ".panel-buttons button"
+    );
+
+    buttons.forEach(button => {
+        button.disabled = true;
+    });
+
+    try {
+        const config = await loadPanelConfig();
+        await action(config);
+    } catch (error) {
+        panelResult.textContent = "Error: " + error.message;
+    } finally {
+        panelBusy = false;
+
+        buttons.forEach(button => {
+            button.disabled = false;
+        });
+
+        update();
+    }
+}
+
+
+// Send a full message, optionally followed by SUBMIT.
+async function sendPanelMessage(submit) {
+    await runPanelAction(async config => {
+        const message = document.getElementById(
+            "panel-message"
+        ).value;
+
+        if (!message.length) {
+            throw new Error("Type a message first.");
+        }
+
+        // Validate the whole message before sending any bytes.
+        const bytes = encodePanelMessage(message, config);
+
+        for (let i = 0; i < bytes.length; i++) {
+            await sendPanelByte(bytes[i]);
+
+            panelResult.textContent =
+                "Sending " + (i + 1) + " / " +
+                bytes.length + " characters...";
+        }
+
+        if (submit) {
+            await sendPanelByte(config.commands.submit);
+            panelResult.textContent =
+                "Message submitted to Gemini.";
+        } else {
+            panelResult.textContent =
+                "Draft sent. Waiting for submit.";
+        }
+    });
+}
+
+
+// Send one control command.
+async function panelCommand(command) {
+    await runPanelAction(async config => {
+        await sendPanelByte(config.commands[command]);
+        panelResult.textContent = "Command sent: " + command;
+    });
+}
+
+
+document.getElementById("panel-send").onclick =
+    () => sendPanelMessage(true);
+
+document.getElementById("panel-draft").onclick =
+    () => sendPanelMessage(false);
+
+document.getElementById("panel-submit").onclick =
+    () => panelCommand("submit");
+
+document.getElementById("panel-clear").onclick =
+    () => panelCommand("clear_draft");
+
+document.getElementById("panel-cancel").onclick =
+    () => panelCommand("cancel");
+
+document.getElementById("panel-memory").onclick =
+    () => {
+        if (confirm("Clear all conversation memory?")) {
+            panelCommand("clear_memory");
+        }
+    };
+
+document.getElementById("panel-send-byte").onclick =
+    () => runPanelAction(async () => {
+        const input = document.getElementById("panel-byte");
+
+        if (input.value === "") {
+            throw new Error("Enter a byte first.");
+        }
+
+        const value = Number(input.value);
+        await sendPanelByte(value);
+
+        panelResult.textContent =
+            "Byte sent: " + value +
+            " (" + value.toString(2).padStart(8, "0") + ")";
+    });
 
     </script>
 
