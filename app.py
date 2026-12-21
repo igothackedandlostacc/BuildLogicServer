@@ -704,8 +704,118 @@ def dashboard():
         <div class="label">CONVERSATION MEMORY</div>
         <div class="value" id="memory">0 messages</div>
     </div>
+    <div class="card">
+    <h2>Control panel</h2>
 
-    <script>
+    <label for="panel-message">Message to Gemini</label>
+
+    <textarea
+        id="panel-message"
+        rows="4"
+        placeholder="Type a message..."
+    ></textarea>
+
+    <div class="panel-buttons">
+        <button id="panel-send">Send message</button>
+        <button id="panel-draft">Send without submitting</button>
+    </div>
+
+    <hr>
+
+    <label for="panel-byte">Send a raw byte</label>
+
+    <div class="panel-buttons">
+        <input
+            id="panel-byte"
+            type="number"
+            min="0"
+            max="255"
+            value="0"
+        >
+        <button id="panel-send-byte">Send byte</button>
+    </div>
+
+    <hr>
+
+    <div class="panel-buttons">
+        <button id="panel-submit">Submit draft</button>
+        <button id="panel-clear">Clear draft</button>
+        <button id="panel-cancel">Cancel response</button>
+        <button id="panel-memory">Clear memory</button>
+    </div>
+
+    <p id="panel-result" role="status">Ready.</p>
+</div>
+
+<style>
+    #panel-message {
+        display: block;
+        box-sizing: border-box;
+        width: 100%;
+        margin: 10px 0;
+        padding: 12px;
+        background: #111;
+        color: #eee;
+        border: 1px solid #555;
+        border-radius: 6px;
+        font: inherit;
+        resize: vertical;
+    }
+
+    .panel-buttons {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        margin: 10px 0;
+    }
+
+    .panel-buttons button,
+    #panel-byte {
+        padding: 10px;
+        border: 1px solid #555;
+        border-radius: 6px;
+        background: #303030;
+        color: #eee;
+        font: inherit;
+    }
+
+    .panel-buttons button {
+        cursor: pointer;
+    }
+
+    .panel-buttons button:hover {
+        background: #404040;
+    }
+
+    .panel-buttons button:disabled {
+        opacity: 0.5;
+        cursor: wait;
+    }
+
+    #panel-send {
+        background: #245b9b;
+    }
+
+    #panel-memory {
+        color: #ffaaaa;
+    }
+
+    #panel-byte {
+        width: 80px;
+    }
+
+    #panel-result {
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+    }
+
+    .card hr {
+        border: 0;
+        border-top: 1px solid #444;
+        margin: 18px 0;
+    }
+</style>
+    <script>    
 
         async function update() {
 
